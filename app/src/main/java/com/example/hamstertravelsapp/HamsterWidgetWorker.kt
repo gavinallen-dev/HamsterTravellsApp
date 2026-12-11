@@ -53,6 +53,7 @@ class HamsterWidgetWorker(
          */
         val KEY_HOURLY_ACTIVITY = stringPreferencesKey("hourly_activity")
 
+        private const val TRANSACTION_CHANNEL_ID = "1061276"
         private const val DAILY_CHANNEL_ID = "3540677"
         private const val DAILY_READ_API_KEY = "51BNZU5YHL8CMLXK"
 
@@ -64,6 +65,9 @@ class HamsterWidgetWorker(
 
         private const val HOUR_MS = 60L * 60 * 1000
 
+        /** ThingSpeak caps a single feeds.json response at 8000 entries. */
+        private const val MAX_RESULTS = 8000
+
         private const val TAG = "HamsterWidgetWorker"
     }
 
@@ -74,7 +78,7 @@ class HamsterWidgetWorker(
 
             val url = "https://api.thingspeak.com/channels/$DAILY_CHANNEL_ID/feeds.json" +
                 "?api_key=$DAILY_READ_API_KEY" +
-                "&results=8000" +
+                "&results=$MAX_RESULTS" +
                 "&start=${ReportingWindow.toThingSpeakParam(rangeStart)}" +
                 "&end=${ReportingWindow.toThingSpeakParam(windowEnd)}"
 
@@ -90,7 +94,6 @@ class HamsterWidgetWorker(
             }
 
             val peakByWindow = mutableMapOf<Int, Double>()
-            val totalsByTime = mutableListOf<Pair<Long, Double>>()
             var maxTotal = 0.0
             var latestReading = 0L
 
@@ -106,15 +109,13 @@ class HamsterWidgetWorker(
                 // is showing rather than when the worker happened to run.
                 latestReading = maxOf(latestReading, timestamp)
 
-                if (total != null) {
-                    maxTotal = maxOf(maxTotal, total)
-                    totalsByTime += timestamp to total
+                total?.let { maxTotal = maxOf(maxTotal, it) }
+                daily?.let {
+                    val windowIndex = ReportingWindow.windowIndexOf(timestamp, windowEnd)
+                    if (windowIndex >= 0) {
+                        peakByWindow[windowIndex] = maxOf(peakByWindow[windowIndex] ?: 0.0, it)
+                    }
                 }
-
-                if (daily == null) continue
-                val windowIndex = ReportingWindow.windowIndexOf(timestamp, windowEnd)
-                if (windowIndex < 0) continue
-                peakByWindow[windowIndex] = maxOf(peakByWindow[windowIndex] ?: 0.0, daily)
             }
 
             if (peakByWindow.isEmpty() && (maxTotal == 0.0)) {
@@ -137,7 +138,9 @@ class HamsterWidgetWorker(
                 100.0
             }
 
-            val hourlyActivity = hourlyActivity(totalsByTime, windowEnd)
+            val windowStart = windowEnd - ReportingWindow.WINDOW_MS
+            val hasWindowReading = peakByWindow.containsKey(0) || (latestReading > windowStart)
+            val hourlyActivity = fetchHourlyActivity(windowEnd, hasWindowReading)
 
             // Reported in UTC to match the midday window boundaries and the in-app chart axes.
             val hasReading = latestReading > 0L
@@ -180,41 +183,46 @@ class HamsterWidgetWorker(
      * Metres run in each hour of the reporting window ending at [windowEnd], oldest hour first,
      * comma separated for storage.
      *
-     * Derived from the differences between consecutive cumulative totals rather than from the
-     * rolling daily field, which is a 12 hour window and so says nothing about a single hour.
-     * Each difference is credited to the hour of the later reading, so the first hour picks up the
-     * run since the last reading before the window - the request reaches back far enough that one
-     * is normally present. Differences that are not increases are dropped: they only occur when
-     * the counter resets, and nothing was run.
+     * Fetched directly from the transactional channel (1061276) where each batch of running is
+     * logged as a single "sprint" with a distance in field2. Each sprint distance is added to the
+     * hour bucket in which it occurred.
      *
-     * Returns all zeroes when the window held readings but none of them showed a run, and an
-     * empty string only when it held no comparable readings at all. The widget distinguishes the
-     * two: a quiet night still draws its baseline, where a silent sensor draws nothing.
+     * Returns all zeroes when the window was covered by the sensor but no sprints were logged,
+     * and an empty string only when there were no sensor readings for the window at all.
+     * The widget draws the first as a flat baseline (quiet night) and omits the strip entirely
+     * for the second (silent sensor).
      */
-    private fun hourlyActivity(
-        totalsByTime: List<Pair<Long, Double>>,
-        windowEnd: Long,
-    ): String {
+    private fun fetchHourlyActivity(windowEnd: Long, hasWindowReading: Boolean): String {
+        if (!hasWindowReading) return ""
+
         val windowStart = windowEnd - ReportingWindow.WINDOW_MS
+        val url = "https://api.thingspeak.com/channels/$TRANSACTION_CHANNEL_ID/feeds.json" +
+            "?results=$MAX_RESULTS" +
+            "&start=${ReportingWindow.toThingSpeakParam(windowStart)}" +
+            "&end=${ReportingWindow.toThingSpeakParam(windowEnd)}"
+
+        val body = httpGet(url) ?: return ""
+        val feeds = JSONObject(body).optJSONArray("feeds")
+
         val perHour = DoubleArray(ACTIVITY_HOURS)
-        var hasReadings = false
 
-        val sorted = totalsByTime.sortedBy { (timestamp, _) -> timestamp }
-        for (i in 1 until sorted.size) {
-            val (_, previousTotal) = sorted[i - 1]
-            val (timestamp, total) = sorted[i]
-            if ((timestamp <= windowStart) || (timestamp > windowEnd)) continue
-            hasReadings = true
+        if (feeds != null) {
+            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
 
-            val run = total - previousTotal
-            if (run <= 0.0) continue
+            for (i in 0 until feeds.length()) {
+                val feed = feeds.optJSONObject(i) ?: continue
+                val timestamp = sdf.parse(feed.optString("created_at"))?.time ?: continue
+                if ((timestamp <= windowStart) || (timestamp > windowEnd)) continue
 
-            val hour = ((timestamp - windowStart) / HOUR_MS).toInt()
-                .coerceIn(0, ACTIVITY_HOURS - 1)
-            perHour[hour] += run
+                val sprint = feed.positiveDouble("field2") ?: continue
+                val hour = ((timestamp - windowStart) / HOUR_MS).toInt()
+                    .coerceIn(0, ACTIVITY_HOURS - 1)
+                perHour[hour] += sprint
+            }
         }
 
-        if (!hasReadings) return ""
         return perHour.joinToString(",") { metres -> metres.roundToInt().toString() }
     }
 
