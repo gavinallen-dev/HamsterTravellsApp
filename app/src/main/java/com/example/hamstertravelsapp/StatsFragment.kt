@@ -268,8 +268,10 @@ class StatsFragment : Fragment() {
             TotalMode.LAST_PER_WINDOW -> inRange
                 .groupBy { (timestamp) -> ReportingWindow.windowIndexOf(timestamp, windowEnd) }
                 .values
+                .asSequence()
                 .mapNotNull { bucket -> bucket.maxByOrNull { (timestamp) -> timestamp } }
                 .sortedBy { (timestamp) -> timestamp }
+                .toList()
         }
 
         if (points.isEmpty()) {
@@ -350,7 +352,7 @@ class StatsFragment : Fragment() {
                     }
                 }
             }
-            .groupBy({ (windowIndex, _) -> windowIndex }, { (_, distance) -> distance })
+            .groupBy({ (windowIndex, _) -> windowIndex }) { (_, distance) -> distance }
             .mapValues { (_, distances) -> distances.max() }
 
         if (maxPerWindow.isEmpty()) {

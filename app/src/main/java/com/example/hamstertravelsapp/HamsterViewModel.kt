@@ -247,7 +247,7 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
                 distance = currentDist,
                 flag = "🐹",
                 isCurrent = true,
-            )
+            ),
         )
 
         _leaderboard.value = list.sortedBy { (_, distance) -> distance }
@@ -346,11 +346,10 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
                 }
                 fetchChunk(queue, chunks, index + 1, collected)
             },
-            { error ->
-                Log.e(TAG, "Error fetching history chunk $index: $error")
-                fetchChunk(queue, chunks, index + 1, collected)
-            },
-        )
+        ) { error ->
+            Log.e(TAG, "Error fetching history chunk $index: $error")
+            fetchChunk(queue, chunks, index + 1, collected)
+        }
         queue.add(request)
     }
 
@@ -365,7 +364,7 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
         for (i in 0 until feeds.length()) {
             val feed = feeds.optJSONObject(i) ?: continue
             val timestamp = sdf.parse(feed.optString("created_at"))?.time ?: continue
-            if (timestamp !in start until end) continue
+            if (timestamp !in (start until end)) continue
 
             val dailyDistance = feed.positiveDouble("field2")
             val totalDistance = feed.positiveDouble("field4")
@@ -401,6 +400,7 @@ class HamsterViewModel(application: Application) : AndroidViewModel(application)
                 try {
                     val feeds = response.optJSONArray("feeds")
                     val maxTotal = (0 until (feeds?.length() ?: 0))
+                        .asSequence()
                         .mapNotNull { i -> feeds?.optJSONObject(i)?.positiveDouble("field4") }
                         .maxOrNull()
 
